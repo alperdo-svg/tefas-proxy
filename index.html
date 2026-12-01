@@ -282,6 +282,7 @@ function App() {
   const [reportFund, setReportFund] = useState('');
   const [reportPeriod, setReportPeriod] = useState('1y');
   const [expandedFund, setExpandedFund] = useState(null);
+  const [bakiyeCur, setBakiyeCur] = useState('TL'); // Yuvarlanan Bakiye döküm para birimi: 'TL' | 'DOVIZ'
   // ===== Fon Tarayıcı / Karşılaştırma =====
   const [scrFunds, setScrFunds] = useState([]);
   const [scrLoading, setScrLoading] = useState(false);
@@ -704,13 +705,44 @@ function App() {
       const ilkAlis = txs[0].price;
       const oranToplam = ilkAlis > 0 ? ((guncel / ilkAlis - 1) * 365) / gunTotal * 100 : 0;
       const acik = netShares > 0.000001;
+
+      // ---- Döviz görünümü: TL değerleri, her tarihin bir önceki iş günü TCMB kuruna bölünür ----
+      const para = fonParaBirimi(fund ? fund.name : '');
+      let d_ledger = null, d_bakiye = null, d_kazanc = null, d_guncel = null, d_ilkAlis = null, d_oran = null, dovizOk = false;
+      if (para !== 'TRY' && (kur || tcmbMap)) {
+        const rateMap = {};
+        const ecb = kur ? (para === 'EUR' ? kur.eurtry : kur.usdtry) : null;
+        if (ecb) Object.assign(rateMap, ecb);
+        if (tcmbMap) for (const [d, v] of Object.entries(tcmbMap)) { const rr = para === 'EUR' ? v.eurAlis : v.usdAlis; if (rr != null) rateMap[d] = rr; }
+        const rdates = Object.keys(rateMap).sort();
+        const rateBefore = (d) => { let lo = 0, hi = rdates.length - 1, ans = null; while (lo <= hi) { const mid = (lo + hi) >> 1; if (rdates[mid] < d) { ans = rdates[mid]; lo = mid + 1; } else hi = mid - 1; } return ans != null ? rateMap[ans] : null; };
+        if (rdates.length) {
+          dovizOk = true;
+          d_ledger = ledger.map((r) => {
+            const rb = rateBefore(r.bas), re = rateBefore(r.bit);
+            if (!rb || !re) return { ...r, _na: true };
+            const dAcilis = r.acilis / rb, dKapanis = r.kapanis / re;
+            const dD = r.adet * dAcilis, dGain = r.adet * (dKapanis - dAcilis), dJ = dD + dGain;
+            const dOran = dAcilis > 0 ? ((dKapanis / dAcilis - 1) * 365) / r.gun * 100 : 0;
+            return { ...r, dAcilis, dKapanis, dD, dGain, dJ, dOran };
+          });
+          const rGuncel = rateBefore(lastClose.date), rIlk = rateBefore(firstBuy);
+          d_guncel = rGuncel ? guncel / rGuncel : null;
+          d_ilkAlis = rIlk ? ilkAlis / rIlk : null;
+          d_bakiye = d_guncel != null ? netShares * d_guncel : null;
+          d_kazanc = d_ledger.reduce((s, r) => s + (r._na ? 0 : r.dGain), 0);
+          d_oran = (d_ilkAlis && d_guncel && d_ilkAlis > 0) ? ((d_guncel / d_ilkAlis - 1) * 365) / gunTotal * 100 : null;
+        }
+      }
+
       out.push({
         code, name: fund ? fund.name : '', durum: acik ? 'Açık · Alış' : 'Kapalı · Satış', acik,
         ilkAlis, guncel, gun: gunTotal, bakiye, kazanc, oran: oranToplam, netShares, ledger, txs,
+        para, dovizOk, d_ledger, d_bakiye, d_kazanc, d_guncel, d_ilkAlis, d_oran,
       });
     });
     return out;
-  }, [visTx, priceHistory, definedFunds]);
+  }, [visTx, priceHistory, definedFunds, kur, tcmbMap]);
 
   const handleAddTransaction = (e) => {
     e.preventDefault();
@@ -1066,13 +1098,14 @@ function App() {
       .finally(() => setKurLoading(false));
   };
   useEffect(() => {
-    if ((activeTab === 'endeks' || activeTab === 'portfolio') && !kur && !kurLoading && !kurErr) fetchKur();
+    if ((activeTab === 'endeks' || activeTab === 'portfolio' || activeTab === 'history') && !kur && !kurLoading && !kurErr) fetchKur();
   }, [activeTab]);
 
-  // Döviz fon fiyat geçmişi açılınca son ~3 ayın GERÇEK TCMB bültenini çek ($ Fiyat sütunu TCMB'yle tutsun)
+  // Döviz fon seçilince son ~3 ayın GERÇEK TCMB bültenini çek (hem $ Fiyat sütunu hem Yuvarlanan Bakiye döviz görünümü)
   useEffect(() => {
-    if (activeTab !== 'portfolio' || !historyViewFund) return;
-    if (fonParaBirimi(fonAdiOf(historyViewFund)) === 'TRY') return;
+    const dovizPortfoy = activeTab === 'portfolio' && historyViewFund && fonParaBirimi(fonAdiOf(historyViewFund)) !== 'TRY';
+    const dovizBakiye = activeTab === 'history' && expandedFund && fonParaBirimi(fonAdiOf(expandedFund)) !== 'TRY';
+    if (!dovizPortfoy && !dovizBakiye) return;
     if (tcmbMap || tcmbLoading) return;
     setTcmbLoading(true);
     const bit = new Date().toISOString().slice(0, 10);
@@ -1082,7 +1115,7 @@ function App() {
       .then((j) => { if (j && j.ok && j.gunler) setTcmbMap(j.gunler); })
       .catch(() => {})
       .finally(() => setTcmbLoading(false));
-  }, [activeTab, historyViewFund]);
+  }, [activeTab, historyViewFund, expandedFund]);
 
   const ownedCodes = useMemo(() => {
     const s = new Set();
@@ -1940,30 +1973,51 @@ function App() {
                               <td className={`p-3 text-right font-bold ${p.oran >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>%{p.oran.toLocaleString('tr-TR', { maximumFractionDigits: 2 })}</td>
                               <td className="p-3 text-center text-indigo-600"><ChevronDown size={16} className={`inline transition-transform ${expandedFund === p.code ? 'rotate-180' : ''}`} /></td>
                             </tr>
-                            {expandedFund === p.code && (
+                            {expandedFund === p.code && (() => {
+                              const isDvz = p.para !== 'TRY';
+                              const dvz = isDvz && bakiyeCur === 'DOVIZ' && p.dovizOk;
+                              const sym = paraSembol(p.para);
+                              const fmtMoney = (v) => dvz ? (v == null ? '—' : sym + v.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })) : fmtCur(v);
+                              const fmtMoneyS = (v) => dvz ? (v == null ? '—' : (v > 0 ? '+' : '') + sym + v.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })) : (v > 0 ? '+' : '') + fmtCur(v);
+                              const fmtPx = (v) => dvz ? (v == null ? '—' : sym + v.toLocaleString('tr-TR', { minimumFractionDigits: 6, maximumFractionDigits: 6 })) : fmtPrice(v);
+                              const rows = dvz ? (p.d_ledger || []) : p.ledger;
+                              return (
                               <tr className="bg-slate-50/60">
                                 <td colSpan="9" className="p-4">
-                                  <div className="text-xs font-bold text-slate-500 uppercase mb-2">Gün Gün Döküm — Yuvarlanan Bakiye</div>
+                                  <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
+                                    <div className="text-xs font-bold text-slate-500 uppercase">Gün Gün Döküm — Yuvarlanan Bakiye{dvz && <span className="text-slate-400 normal-case font-normal"> · {p.para} bazında (TL ÷ önceki iş günü TCMB)</span>}</div>
+                                    {isDvz && (
+                                      <div className="inline-flex bg-slate-100 rounded-lg p-0.5 gap-0.5">
+                                        {[['TL', '₺ TL'], ['DOVIZ', sym + ' ' + p.para]].map(([k, l]) => (
+                                          <button key={k} onClick={(e) => { e.stopPropagation(); setBakiyeCur(k); }} className={`px-3 py-1 rounded-md text-xs font-bold ${bakiyeCur === k ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>{l}</button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {isDvz && bakiyeCur === 'DOVIZ' && !p.dovizOk && <div className="text-[11px] text-amber-600 mb-2">Kur verisi henüz gelmedi; Endeksler'den "Yenile" deyip tekrar açın.</div>}
                                   <div className="max-h-80 overflow-auto border border-slate-200 rounded-lg bg-white">
                                     <table className="w-full text-left border-collapse text-[11px] min-w-[760px]">
                                       <thead className="sticky top-0 bg-slate-100 text-slate-500 uppercase">
                                         <tr><th className="p-2 text-left">BAŞLANGIÇ</th><th className="p-2 text-left">BİTİŞ</th><th className="p-2 text-right">İŞLEMDEKİ FON BAKİYESİ</th><th className="p-2 text-right">ADET</th><th className="p-2 text-right">AÇILIŞ FİYATI</th><th className="p-2 text-right">KAPANIŞ FİYATI</th><th className="p-2 text-right">ORAN(YIL)</th><th className="p-2 text-right">KAZANÇ</th><th className="p-2 text-right">TOPLAM TUTAR</th><th className="p-2 text-center">İŞLEM</th></tr>
                                       </thead>
                                       <tbody className="divide-y divide-slate-100">
-                                        {p.ledger.length === 0 ? (
+                                        {rows.length === 0 ? (
                                           <tr><td colSpan="10" className="p-4 text-center text-slate-400">Gün gün döküm için fiyat geçmişi yok. "TEFAS Canlı Veri Çek"e basın.</td></tr>
                                         ) : (
-                                          [...p.ledger].reverse().map((r) => (
+                                          [...rows].reverse().map((r) => {
+                                            const na = dvz && r._na;
+                                            const vD = dvz ? r.dD : r.D, vAc = dvz ? r.dAcilis : r.acilis, vKa = dvz ? r.dKapanis : r.kapanis, vOr = dvz ? r.dOran : r.oran, vGa = dvz ? r.dGain : r.gain, vJ = dvz ? r.dJ : r.J;
+                                            return (
                                             <tr key={r.bit} className="hover:bg-slate-50">
                                               <td className="p-2 text-slate-600 font-medium whitespace-nowrap">{new Date(r.bas).toLocaleDateString('tr-TR')}</td>
                                               <td className="p-2 text-slate-600 font-medium whitespace-nowrap">{new Date(r.bit).toLocaleDateString('tr-TR')}</td>
-                                              <td className="p-2 text-right font-mono text-slate-700">{fmtCur(r.D)}</td>
+                                              <td className="p-2 text-right font-mono text-slate-700">{na ? '—' : fmtMoney(vD)}</td>
                                               <td className="p-2 text-right font-mono text-slate-500">{r.adet != null ? r.adet.toLocaleString('tr-TR', { maximumFractionDigits: 6 }) : '-'}</td>
-                                              <td className="p-2 text-right font-mono text-slate-500">{fmtPrice(r.acilis)}</td>
-                                              <td className="p-2 text-right font-mono text-slate-700">{fmtPrice(r.kapanis)}</td>
-                                              <td className="p-2 text-right font-bold text-slate-600">%{r.oran.toLocaleString('tr-TR', { maximumFractionDigits: 2 })}</td>
-                                              <td className={`p-2 text-right font-bold ${r.gain >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{r.gain > 0 ? '+' : ''}{fmtCur(r.gain)}</td>
-                                              <td className="p-2 text-right font-bold text-slate-800">{fmtCur(r.J)}</td>
+                                              <td className="p-2 text-right font-mono text-slate-500">{na ? '—' : fmtPx(vAc)}</td>
+                                              <td className="p-2 text-right font-mono text-slate-700">{na ? '—' : fmtPx(vKa)}</td>
+                                              <td className="p-2 text-right font-bold text-slate-600">{na ? '—' : '%' + vOr.toLocaleString('tr-TR', { maximumFractionDigits: 2 })}</td>
+                                              <td className={`p-2 text-right font-bold ${(vGa || 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{na ? '—' : fmtMoneyS(vGa)}</td>
+                                              <td className="p-2 text-right font-bold text-slate-800">{na ? '—' : fmtMoney(vJ)}</td>
                                               <td className="p-2 text-center whitespace-nowrap">
                                                 {r.txsOnBas && r.txsOnBas.length > 0 ? (
                                                   <div className="flex items-center justify-center gap-1">
@@ -1977,14 +2031,16 @@ function App() {
                                                 ) : <span className="text-slate-300">–</span>}
                                               </td>
                                             </tr>
-                                          ))
+                                          ); })
                                         )}
                                       </tbody>
                                     </table>
                                   </div>
+                                  {dvz && <div className="mt-2 text-[10px] text-slate-400">{p.para} değerleri, her günün TL kapanışı bir önceki iş günü TCMB {p.para}/TRY alış kuruna bölünerek hesaplanır — fonun kur etkisinden arındırılmış ({p.para} bazlı) hareketi. Güncel {p.para} bakiye {p.d_bakiye != null ? sym + p.d_bakiye.toLocaleString('tr-TR', { maximumFractionDigits: 2 }) : '—'} · {p.para} kazanç {p.d_kazanc != null ? (p.d_kazanc > 0 ? '+' : '') + sym + p.d_kazanc.toLocaleString('tr-TR', { maximumFractionDigits: 2 }) : '—'}.</div>}
                                 </td>
                               </tr>
-                            )}
+                              );
+                            })()}
                           </React.Fragment>
                         ))}
                       </tbody>
