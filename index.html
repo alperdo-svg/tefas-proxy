@@ -1474,7 +1474,7 @@ function App() {
           netTL = p * q - stopajTL;
           qty -= q; cost -= q * avg; if (qty <= 1e-9) { qty = 0; cost = 0; lotStart = null; }
         }
-        rows.push({ id: t.id, date: t.date, createdAt: t.createdAt || 0, fundCode: code, name, type: t.type, portfolioId: pfId, quantity: q, price: p, tutar: t.totalAmount != null ? t.totalAmount : q * p, kazanc, stopajRate: rate, stopajTL, netTL, split, bal: qty });
+        rows.push({ id: t.id, date: t.date, createdAt: t.createdAt || 0, fundCode: code, name, type: t.type, portfolioId: pfId, quantity: q, price: p, tutar: t.totalAmount != null ? t.totalAmount : q * p, kazanc, stopajRate: rate, stopajTL, netTL, split, bal: qty, balTL: qty * p });
       });
     });
     return rows;
@@ -1493,6 +1493,16 @@ function App() {
     src.forEach((r) => { if (r.type === 'buy') alis += r.tutar; else { satisBrut += r.tutar; stopaj += (r.stopajTL || 0); net += (r.netTL != null ? r.netTL : r.tutar); } });
     return { alis, satisBrut, stopaj, net };
   }, [ekstre, histFon]);
+  // Güncel bakiye (bugünkü fiyatla) — filtreye göre
+  const ekstreGuncel = useMemo(() => {
+    const codes = histFon === 'all' ? [...new Set(ekstre.map((r) => r.fundCode))] : [histFon];
+    let adet = 0, deger = 0; let eksikFiyat = false;
+    codes.forEach((c) => {
+      const net = ekstre.filter((r) => r.fundCode === c).reduce((s, r) => s + (r.type === 'buy' ? r.quantity : -r.quantity), 0);
+      if (net > 1e-6) { adet += net; const mp = marketPrices[c]; if (mp && mp.value > 0) deger += net * mp.value; else eksikFiyat = true; }
+    });
+    return { adet, deger, tekFon: histFon !== 'all', eksikFiyat };
+  }, [ekstre, histFon, marketPrices]);
 
   // Risk-ayarlı getiri için dinamik yorum
   const riskAdjYorum = (d) => {
@@ -1991,11 +2001,21 @@ function App() {
                               <span className="bg-emerald-50 border border-emerald-100 rounded-lg px-2.5 py-1">Satış net <b className="text-emerald-700">{fmtCur(ekstreToplam.net)}</b></span>
                             </div>
                           </div>
+                          {ekstreGuncel.adet > 0 && (
+                            <div className="mb-3 bg-[#1E3A5F] text-white rounded-xl px-4 py-2.5 flex items-center justify-between flex-wrap gap-2">
+                              <span className="text-xs font-bold uppercase tracking-wider text-slate-300">Güncel Bakiye {ekstreGuncel.tekFon ? `· ${histFon}` : '· tüm açık fonlar'}</span>
+                              <span className="text-right">
+                                {ekstreGuncel.tekFon && <span className="font-mono text-slate-200 mr-3">{fmtQty(ekstreGuncel.adet)} adet</span>}
+                                <b className="text-lg">{ekstreGuncel.eksikFiyat ? '≈ ' : ''}{fmtCur(ekstreGuncel.deger)}</b>
+                                <span className="text-[10px] text-slate-400 ml-2">bugünkü fiyatla</span>
+                              </span>
+                            </div>
+                          )}
 
                           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden overflow-x-auto">
                             <table className="w-full text-left border-collapse text-sm min-w-[820px]">
                               <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider text-xs border-b border-slate-200">
-                                <tr><th className="p-3">Tarih</th><th className="p-3">Fon</th><th className="p-3">İşlem</th><th className="p-3 text-right">Adet</th><th className="p-3 text-right">Fiyat</th><th className="p-3 text-right">Tutar</th><th className="p-3 text-right">Kalan Adet</th><th className="p-3">Portföy</th><th className="p-3 text-center"></th></tr>
+                                <tr><th className="p-3">Tarih</th><th className="p-3">Fon</th><th className="p-3">İşlem</th><th className="p-3 text-right">Adet</th><th className="p-3 text-right">Fiyat</th><th className="p-3 text-right">Tutar</th><th className="p-3 text-right">Kalan Adet</th><th className="p-3 text-right">Bakiye (₺)</th><th className="p-3">Portföy</th><th className="p-3 text-center"></th></tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
                                 {ekstreView.map((t) => (
@@ -2008,6 +2028,7 @@ function App() {
                                     <td className="p-3 text-right font-mono text-slate-600">{fmtPrice(t.price)}</td>
                                     <td className={`p-3 text-right font-bold ${t.type === 'buy' ? 'text-slate-800' : 'text-emerald-700'}`}>{t.type === 'buy' ? '−' : '+'}{fmtCur(t.tutar)}</td>
                                     <td className="p-3 text-right font-mono text-slate-500">{fmtQty(t.bal)}</td>
+                                    <td className="p-3 text-right font-mono font-bold text-slate-700">{fmtCur(t.balTL)}</td>
                                     <td className="p-3"><select value={t.portfolioId || (portfolios[0] && portfolios[0].id)} onChange={(e) => moveTx(t.id, e.target.value)} title="Portföyü değiştir" className="border border-slate-200 bg-slate-50 rounded-lg px-2 py-1 text-xs outline-none">{portfolios.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></td>
                                     <td className="p-3 text-center"><button onClick={() => handleDeleteTransaction(t.id)} title="İşlemi sil" className="text-slate-400 hover:text-rose-600 p-1 hover:bg-rose-50 rounded"><Trash2 size={14} /></button></td>
                                   </tr>
@@ -2016,7 +2037,7 @@ function App() {
                                       <td className="p-2"></td>
                                       <td colSpan="4" className="p-2 pl-3 text-[11px] text-slate-500">↳ Stopaj kesintisi {t.stopajTL > 0 ? `(%${t.stopajRate}${t.split ? ' · 5 Eyl ayrımı' : ''})` : ''} · kazanç {t.kazanc != null ? fmtCur(t.kazanc) : '—'}</td>
                                       <td className="p-2 text-right font-bold text-rose-600">{t.stopajTL > 0 ? '−' + fmtCur(t.stopajTL) : fmtCur(0)}</td>
-                                      <td colSpan="3" className="p-2 text-right text-[11px] text-slate-500">Net satış: <b className="text-emerald-700">{fmtCur(t.netTL != null ? t.netTL : t.tutar)}</b></td>
+                                      <td colSpan="4" className="p-2 text-right text-[11px] text-slate-500">Net satış: <b className="text-emerald-700">{fmtCur(t.netTL != null ? t.netTL : t.tutar)}</b></td>
                                     </tr>
                                   )}
                                   </React.Fragment>
