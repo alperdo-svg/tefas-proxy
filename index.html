@@ -103,6 +103,7 @@ const Check = (p) => <Svg {...p}><path d="M20 6 9 17l-5-5"/></Svg>;
 const ArrowDownToLine = (p) => <Svg {...p}><path d="M12 3v12M7 11l5 4 5-4M5 21h14"/></Svg>;
 const ArrowUpFromLine = (p) => <Svg {...p}><path d="M12 21V9M7 13l5-4 5 4M5 3h14"/></Svg>;
 const RefreshCw = (p) => <Svg {...p}><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></Svg>;
+const Upload = (p) => <Svg {...p}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></Svg>;
 const Trash2 = (p) => <Svg {...p}><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></Svg>;
 const Info = (p) => <Svg {...p}><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></Svg>;
 const PieChart = (p) => <Svg {...p}><path d="M21 15.5A9 9 0 1 1 8.5 3"/><path d="M21 12A9 9 0 0 0 12 3v9Z"/></Svg>;
@@ -333,6 +334,13 @@ function App() {
   const [rfRate, setRfRate] = useState('50'); // risksiz getiri (yıllık %), kullanıcı girer
   const [histSub, setHistSub] = useState('islemler'); // Geçmiş Defteri: islemler | bakiye
   const [histFon, setHistFon] = useState('all'); // İşlemler ekstre: fon filtresi
+  // Toplu işlem içe aktarma
+  const [importOpen, setImportOpen] = useState(false);
+  const [impText, setImpText] = useState('');
+  const [impFon, setImpFon] = useState('');
+  const [impPf, setImpPf] = useState('');
+  const [impMode, setImpMode] = useState('add'); // 'add' | 'replace'
+  const [impCol4, setImpCol4] = useState('tutar'); // 4. sütun: 'tutar' | 'fiyat'
   const [raWindow, setRaWindow] = useState(1); // risk-ayarlı hesap penceresi (yıl): 1 | 2 | 3
   const [raExpanded, setRaExpanded] = useState(null); // risk-ayarlı yorum açık fon
   const [modalConfig, setModalConfig] = useState({ isOpen: false, title: '', message: '', onConfirm: null, isAlert: true });
@@ -344,8 +352,8 @@ function App() {
   // ===== Veri Yedekleme (tüm kayıtları JSON dosyasına indir / geri yükle) =====
   const exportBackup = () => {
     const data = {
-      _app: 'FonGetiriPaneli', _version: 1, _exportedAt: new Date().toISOString(),
-      transactions, definedFunds, priceHistory, favorites,
+      _app: 'FonGetiriPaneli', _version: 2, _exportedAt: new Date().toISOString(),
+      transactions, definedFunds, priceHistory, favorites, portfolios,
     };
     try {
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -362,6 +370,7 @@ function App() {
     setDefinedFunds(Array.isArray(d.definedFunds) && d.definedFunds.length ? d.definedFunds : SEED_FUNDS);
     setPriceHistory(d.priceHistory && typeof d.priceHistory === 'object' ? d.priceHistory : {});
     setFavorites(Array.isArray(d.favorites) ? d.favorites : []);
+    if (Array.isArray(d.portfolios) && d.portfolios.length) setPortfolios(d.portfolios);
     showAlert('Geri Yüklendi', 'Yedek başarıyla yüklendi. Tüm kayıtların geri geldi.');
   };
 
@@ -390,14 +399,35 @@ function App() {
   // Seçili portföyün işlemleri ('all' = hepsi)
   const visTx = useMemo(() => activePf === 'all' ? transactions : transactions.filter((t) => (t.portfolioId || (portfolios[0] && portfolios[0].id)) === activePf), [transactions, activePf, portfolios]);
 
+  // FIFO lot kuyruğu — aracı kurum standardı: satış en eski alıştan düşer (tüm maliyet hesapları bunu kullanır)
+  const fifoQueue = (txs) => {
+    const sorted = txs.slice().sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0));
+    const q = []; // {qty, price, date} — en eski önce
+    for (const t of sorted) {
+      const qty = parseFloat(t.quantity), p = parseFloat(t.price);
+      if (!(qty > 0)) continue;
+      if (t.type === 'buy') { q.push({ qty, price: p, date: t.date }); }
+      else {
+        let rem = qty;
+        while (rem > 1e-9 && q.length) {
+          const lot = q[0];
+          const take = Math.min(rem, lot.qty);
+          lot.qty -= take; rem -= take;
+          if (lot.qty <= 1e-9) q.shift();
+        }
+      }
+    }
+    return q;
+  };
+
   const portfolio = useMemo(() => {
     const holdings = {};
-    [...visTx].sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0)).forEach((t) => {
-      if (!holdings[t.fundCode]) holdings[t.fundCode] = { code: t.fundCode, quantity: 0, totalCost: 0 };
-      const h = holdings[t.fundCode];
-      const qty = parseFloat(t.quantity), prc = parseFloat(t.price);
-      if (t.type === 'buy') { h.quantity += qty; h.totalCost += qty * prc; }
-      else if (t.type === 'sell') { const avgCost = h.quantity > 0 ? h.totalCost / h.quantity : 0; h.quantity -= qty; h.totalCost -= qty * avgCost; }
+    const codes = [...new Set(visTx.map((t) => t.fundCode))];
+    codes.forEach((code) => {
+      const q = fifoQueue(visTx.filter((t) => t.fundCode === code)); // FIFO açık lotlar
+      const quantity = q.reduce((s, l) => s + l.qty, 0);
+      const totalCost = q.reduce((s, l) => s + l.qty * l.price, 0);
+      holdings[code] = { code, quantity, totalCost };
     });
     return Object.values(holdings).filter((h) => h.quantity > 0.001).map((h) => {
       const avgCost = h.totalCost / h.quantity;
@@ -415,26 +445,16 @@ function App() {
     return transactions.filter((t) => t.fundCode === fundCode && t.portfolioId === txPortfolio).reduce((s, t) => s + (t.type === 'buy' ? parseFloat(t.quantity) : -parseFloat(t.quantity)), 0);
   }, [fundCode, transactions, txPortfolio]);
 
-  // Satış için: seçili fonun (o portföydeki) ortalama TL maliyeti + ilk alış tarihi
+  // Satış için: seçili fonun (o portföydeki) FIFO açık lotları + ilk alış tarihi
   const sellBasis = useMemo(() => {
     if (!fundCode || !txPortfolio) return null;
-    const txs = transactions.filter((t) => t.fundCode === fundCode && t.portfolioId === txPortfolio)
-      .slice().sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0));
+    const txs = transactions.filter((t) => t.fundCode === fundCode && t.portfolioId === txPortfolio);
     if (!txs.length) return null;
-    let qty = 0, cost = 0, lotStart = null; // güncel açık lot
-    for (const t of txs) {
-      const q = parseFloat(t.quantity), p = parseFloat(t.price);
-      if (t.type === 'buy') {
-        if (qty <= 1e-9) lotStart = t.date;          // pozisyon sıfırdan açılıyor -> yeni lot
-        qty += q; cost += q * p;
-      } else {                                        // satış: ortalama maliyetten düş
-        const avg = qty > 0 ? cost / qty : 0;
-        qty -= q; cost -= q * avg;
-        if (qty <= 1e-9) { qty = 0; cost = 0; lotStart = null; } // TAM KAPANIŞ -> sıfırla
-      }
-    }
-    if (qty <= 1e-9) return null;                     // açık pozisyon yok
-    return { avgBuyTL: cost / qty, firstDate: lotStart };
+    const queue = fifoQueue(txs);                     // FIFO: açık lotlar (en eski önce) — aracı kurum standardı
+    const totalQty = queue.reduce((s, l) => s + l.qty, 0);
+    if (totalQty <= 1e-9) return null;                // açık pozisyon yok
+    const totalCost = queue.reduce((s, l) => s + l.qty * l.price, 0);
+    return { queue, totalQty, avgBuyTL: totalCost / totalQty, firstDate: queue.length ? queue[0].date : null };
   }, [fundCode, txPortfolio, transactions]);
 
   // Satış modunda fon seçilince/moda geçilince adedi elindeki adetle doldur
@@ -571,29 +591,34 @@ function App() {
     if (!(q > 0) || !(pS > 0) || (cur !== 'TRY' && !rate)) return { incomplete: true };
     const sellTL = cur === 'TRY' ? pS : pS * rate;
     const brutTL = q * sellTL;
-    const maliyetTL = q * sellBasis.avgBuyTL;
-    const kazancTL = brutTL - maliyetTL;
     const type = pfType(txPortfolio);
     const ad = fonAdiOf(fundCode);
     const pp = isParaPiyasasi(ad);
     const autoRate = autoStopaj(ad, type);
     const oRate = stopajRateOverride != null && stopajRateOverride !== '' ? parseTRNumber(stopajRateOverride) : autoRate;
     const rateUsed = isNaN(oRate) ? autoRate : oRate;
-    // 5 Eylül kısmi ayrım: kurumsal + para piyasası + 5 Eylül öncesi alım
-    let taxableTL = Math.max(0, kazancTL); let split = null; let needP4 = false;
-    if (type === 'kurumsal' && pp && sellBasis.firstDate < '2026-09-05') {
-      const p4e = fiyatEntryAt(fundCode, STOPAJ_TARIH);
-      const yakin = p4e && ((new Date(STOPAJ_TARIH) - new Date(p4e.date)) / 86400000) <= 7;
-      if (yakin) {
-        const p4 = p4e.value;
-        const postGainTL = Math.max(0, (sellTL - p4) * q);   // 5 Eylül sonrası (stopajlı)
-        const preGainTL = (p4 - sellBasis.avgBuyTL) * q;      // öncesi (stopajsız)
-        taxableTL = postGainTL; split = { p4, p4date: p4e.date, preGainTL, postGainTL };
+    // FIFO: satılan q payı açık lotların önünden tüket; her lot için 5 Eylül ayrımı
+    const p4e = (type === 'kurumsal' && pp) ? fiyatEntryAt(fundCode, STOPAJ_TARIH) : null;
+    const p4yakin = p4e && ((new Date(STOPAJ_TARIH) - new Date(p4e.date)) / 86400000) <= 7;
+    let remain = q, maliyetTL = 0, taxableTL = 0, needP4 = false, splitUsed = false, preGainTL = 0, postGainTL = 0;
+    for (const lot of sellBasis.queue) {
+      if (remain <= 1e-9) break;
+      const take = Math.min(remain, lot.qty);
+      maliyetTL += take * lot.price;
+      let base = lot.price; // bu lotun vergi matrahı referansı
+      if (type === 'kurumsal' && pp && lot.date < '2026-09-05') {
+        if (p4yakin) { base = p4e.value; splitUsed = true; preGainTL += (p4e.value - lot.price) * take; postGainTL += (sellTL - p4e.value) * take; }
+        else { needP4 = true; }
       } else {
-        needP4 = true; // 4 Eylül'e yakın fiyat yok -> ayrım yapılamaz, yanlış hesap yapma
+        postGainTL += (sellTL - lot.price) * take;
       }
+      taxableTL += (sellTL - base) * take;
+      remain -= take;
     }
-    const stopajTL = needP4 ? null : Math.max(0, taxableTL) * rateUsed / 100;
+    const kazancTL = brutTL - maliyetTL;
+    taxableTL = Math.max(0, taxableTL);
+    const split = splitUsed ? { p4: p4e.value, p4date: p4e.date, preGainTL, postGainTL } : null;
+    const stopajTL = needP4 ? null : taxableTL * rateUsed / 100;
     const netTL = needP4 ? null : brutTL - stopajTL;
     return { cur, rate, sellTL, brutTL, maliyetTL, kazancTL, type, pp, autoRate, rateUsed, taxableTL, stopajTL, netTL, split, needP4, overridden: stopajRateOverride != null && stopajRateOverride !== '' };
   }, [txType, fundCode, txPortfolio, txQty, txPrice, txRate, sellBasis, stopajRateOverride, portfolios, priceHistory, txCurOverride]);
@@ -617,20 +642,16 @@ function App() {
     let toplamStopaj = 0;
     Object.entries(groups).forEach(([k, txs]) => {
       const code = k.split('|')[0], pfId = k.split('|')[1];
-      const sorted = txs.slice().sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0));
-      let qty = 0, cost = 0, lotStart = null;
-      for (const t of sorted) { const q = parseFloat(t.quantity), p = parseFloat(t.price); if (t.type === 'buy') { if (qty <= 1e-9) lotStart = t.date; qty += q; cost += q * p; } else { const avg = qty > 0 ? cost / qty : 0; qty -= q; cost -= q * avg; if (qty <= 1e-9) { qty = 0; cost = 0; lotStart = null; } } }
+      const Q = fifoQueue(txs); // FIFO açık lotlar
+      const qty = Q.reduce((s, l) => s + l.qty, 0);
       if (qty <= 1e-9) return;
-      const avgBuyTL = cost / qty;
       const tlToday = marketPrices[code] ? marketPrices[code].value : null;
       if (tlToday == null) return;
-      const kazanc = (tlToday - avgBuyTL) * qty;
       const type = pfType(pfId), ad = fonAdiOf(code), pp = isParaPiyasasi(ad), rate = autoStopaj(ad, type);
-      let taxable = Math.max(0, kazanc);
-      if (type === 'kurumsal' && pp && lotStart && lotStart < '2026-09-05') {
-        const p4e = fiyatEntryAt(code, STOPAJ_TARIH);
-        if (p4e && ((new Date(STOPAJ_TARIH) - new Date(p4e.date)) / 86400000) <= 7) taxable = Math.max(0, (tlToday - p4e.value) * qty);
-      }
+      const p4e = (type === 'kurumsal' && pp) ? fiyatEntryAt(code, STOPAJ_TARIH) : null;
+      const p4yakin = p4e && ((new Date(STOPAJ_TARIH) - new Date(p4e.date)) / 86400000) <= 7;
+      let taxable = 0; // tüm açık lotlar bugün satılsa (lot-bazlı 5 Eyl ayrımı)
+      for (const lot of Q) { const base = (type === 'kurumsal' && pp && lot.date < '2026-09-05' && p4yakin) ? p4e.value : lot.price; taxable += (tlToday - base) * lot.qty; }
       toplamStopaj += Math.max(0, taxable) * rate / 100;
     });
     return toplamStopaj;
@@ -848,6 +869,48 @@ function App() {
   };
   const moveTx = (id, pfId) => setTransactions((prev) => prev.map((t) => t.id === id ? { ...t, portfolioId: pfId } : t));
   const moveAllOfFund = (code, pfId) => { if (!pfId) return; setTransactions((prev) => prev.map((t) => t.fundCode === code ? { ...t, portfolioId: pfId } : t)); };
+
+  // ---- Toplu işlem içe aktarma ----
+  // Satır formatı: Tarih | İşlem(A/S) | Adet | (Tutar veya Fiyat) — ayraç: TAB, ;, | veya 2+ boşluk
+  const normDate = (s) => {
+    s = (s || '').trim();
+    let m = s.match(/^(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})/); // DD.MM.YYYY
+    if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+    m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/); // YYYY-MM-DD
+    if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    return null;
+  };
+  const parseImport = (text, col4) => {
+    const out = [];
+    (text || '').split('\n').forEach((ln, i) => {
+      const line = ln.trim(); if (!line) return;
+      const cols = line.split(/\t|;|\||\s{2,}/).map((c) => c.trim()).filter((c) => c !== '');
+      if (cols.length < 4) { out.push({ raw: line, ok: false, err: 'en az 4 sütun gerekli' }); return; }
+      const date = normDate(cols[0]);
+      const tRaw = cols[1].toLocaleLowerCase('tr');
+      const type = /^a|alı|alis|buy/.test(tRaw) ? 'buy' : (/^s|sat|sell/.test(tRaw) ? 'sell' : null);
+      const adet = parseTRNumber(cols[2]);
+      const v = parseTRNumber(cols[3]);
+      if (!date) { out.push({ raw: line, ok: false, err: 'tarih çözülemedi' }); return; }
+      if (!type) { out.push({ raw: line, ok: false, err: 'işlem A/S değil' }); return; }
+      if (!(adet > 0) || !(v > 0)) { out.push({ raw: line, ok: false, err: 'adet/değer sayı değil' }); return; }
+      const price = col4 === 'tutar' ? v / adet : v;
+      const tutar = col4 === 'tutar' ? v : adet * v;
+      out.push({ raw: line, ok: true, date, type, quantity: adet, price, totalAmount: tutar });
+    });
+    return out;
+  };
+  const impRows = useMemo(() => parseImport(impText, impCol4), [impText, impCol4]);
+  const impOk = impRows.filter((r) => r.ok);
+  const doImport = () => {
+    if (!impFon || !impPf || !impOk.length) return;
+    const yeni = impOk.map((r, i) => ({ id: newId(), type: r.type, fundCode: impFon, portfolioId: impPf, quantity: r.quantity, price: r.price, totalAmount: r.totalAmount, currency: 'TRY', rate: null, priceNative: r.price, amountNative: r.totalAmount, date: r.date, createdAt: Date.now() + i }));
+    setTransactions((prev) => {
+      const base = impMode === 'replace' ? prev.filter((t) => !(t.fundCode === impFon && t.portfolioId === impPf)) : prev;
+      return [...base, ...yeni];
+    });
+    setImportOpen(false); setImpText(''); setHistFon(impFon);
+  };
   // TÜM işlemlerden (portföy filtresiz) fon→portföy dağılımı
   const fonPortfoyList = useMemo(() => {
     const map = {};
@@ -1456,25 +1519,30 @@ function App() {
       const code = k.split('|')[0], pfId = k.slice(code.length + 1);
       const name = nameOf(code);
       const sorted = txs.slice().sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0));
-      let qty = 0, cost = 0, lotStart = null;
+      const Q = []; // FIFO lot kuyruğu {qty, price, date}
       sorted.forEach((t) => {
         const q = parseFloat(t.quantity), p = parseFloat(t.price);
         let kazanc = null, stopajTL = null, netTL = null, rate = null, split = false;
-        if (t.type === 'buy') { if (qty <= 1e-9) lotStart = t.date; qty += q; cost += q * p; }
+        if (t.type === 'buy') { Q.push({ qty: q, price: p, date: t.date }); }
         else {
-          const avg = qty > 0 ? cost / qty : 0;
-          kazanc = (p - avg) * q;
           const type = pfType(pfId), pp = isParaPiyasasi(name); rate = autoStopaj(name, type);
-          let taxable = Math.max(0, kazanc);
-          if (type === 'kurumsal' && pp && lotStart && lotStart < '2026-09-05') {
-            const p4e = fiyatEntryAt(code, STOPAJ_TARIH);
-            if (p4e && ((new Date(STOPAJ_TARIH) - new Date(p4e.date)) / 86400000) <= 7) { taxable = Math.max(0, (p - p4e.value) * q); split = true; }
+          const p4e = (type === 'kurumsal' && pp) ? fiyatEntryAt(code, STOPAJ_TARIH) : null;
+          const p4yakin = p4e && ((new Date(STOPAJ_TARIH) - new Date(p4e.date)) / 86400000) <= 7;
+          let rem = q, maliyet = 0, taxable = 0;
+          while (rem > 1e-9 && Q.length) {           // FIFO: en eski lottan düş
+            const lot = Q[0]; const take = Math.min(rem, lot.qty);
+            maliyet += take * lot.price;
+            let base = lot.price;
+            if (type === 'kurumsal' && pp && lot.date < '2026-09-05' && p4yakin) { base = p4e.value; split = true; }
+            taxable += (p - base) * take;
+            lot.qty -= take; rem -= take; if (lot.qty <= 1e-9) Q.shift();
           }
+          kazanc = p * q - maliyet;
           stopajTL = Math.max(0, taxable) * rate / 100;
           netTL = p * q - stopajTL;
-          qty -= q; cost -= q * avg; if (qty <= 1e-9) { qty = 0; cost = 0; lotStart = null; }
         }
-        rows.push({ id: t.id, date: t.date, createdAt: t.createdAt || 0, fundCode: code, name, type: t.type, portfolioId: pfId, quantity: q, price: p, tutar: t.totalAmount != null ? t.totalAmount : q * p, kazanc, stopajRate: rate, stopajTL, netTL, split, bal: qty, balTL: qty * p });
+        const bal = Q.reduce((s, l) => s + l.qty, 0);
+        rows.push({ id: t.id, date: t.date, createdAt: t.createdAt || 0, fundCode: code, name, type: t.type, portfolioId: pfId, quantity: q, price: p, tutar: t.totalAmount != null ? t.totalAmount : q * p, kazanc, stopajRate: rate, stopajTL, netTL, split, bal, balTL: bal * p });
       });
     });
     return rows;
@@ -1993,6 +2061,7 @@ function App() {
                                 {ekstreFonlar.map((c) => <option key={c} value={c}>{c}</option>)}
                               </select>
                               <span className="text-[11px] text-slate-400">{ekstreView.length} hareket</span>
+                              <button onClick={() => { setImpFon(histFon !== 'all' ? histFon : (definedFunds[0] ? definedFunds[0].code : '')); setImpPf(portfolios[0] ? portfolios[0].id : ''); setImportOpen(true); }} className="ml-1 inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg px-2.5 py-1.5 text-xs font-semibold"><Upload size={13} /> Toplu İçe Aktar</button>
                             </div>
                             <div className="flex flex-wrap gap-2 text-[11px]">
                               <span className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1">Alış <b className="text-slate-700">{fmtCur(ekstreToplam.alis)}</b></span>
@@ -2694,6 +2763,70 @@ function App() {
           </div>
         )}
 
+        {importOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+            <div className="bg-white rounded-2xl shadow-xl max-w-2xl w-full p-6 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-1">
+                <h3 className="text-xl font-bold text-slate-800 flex items-center gap-2"><Upload size={18} /> Toplu İşlem İçe Aktar</h3>
+                <button onClick={() => setImportOpen(false)} className="text-slate-400 hover:text-slate-600 text-2xl leading-none">×</button>
+              </div>
+              <p className="text-xs text-slate-500 mb-4">Her satır bir işlem: <b>Tarih · İşlem(A/S) · Adet · Tutar</b> (ayraç: TAB, ; , | veya 2+ boşluk). Örn: <code className="bg-slate-100 px-1 rounded">14.10.2026&nbsp;&nbsp;A&nbsp;&nbsp;118.424.322&nbsp;&nbsp;500.423.999,53</code></p>
+              <div className="grid grid-cols-2 gap-3 mb-3">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-500 uppercase">Fon</label>
+                  <select value={impFon} onChange={(e) => setImpFon(e.target.value)} className="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-2 text-sm outline-none mt-1">
+                    {definedFunds.map((f) => <option key={f.code} value={f.code}>{f.code} — {f.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-500 uppercase">Portföy</label>
+                  <select value={impPf} onChange={(e) => setImpPf(e.target.value)} className="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-2 text-sm outline-none mt-1">
+                    {portfolios.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 mb-3 text-sm">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-bold text-slate-500 uppercase">4. sütun</span>
+                  <label className="flex items-center gap-1"><input type="radio" checked={impCol4 === 'tutar'} onChange={() => setImpCol4('tutar')} /> Tutar</label>
+                  <label className="flex items-center gap-1"><input type="radio" checked={impCol4 === 'fiyat'} onChange={() => setImpCol4('fiyat')} /> Fiyat</label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-bold text-slate-500 uppercase">Mod</span>
+                  <label className="flex items-center gap-1"><input type="radio" checked={impMode === 'add'} onChange={() => setImpMode('add')} /> Ekle</label>
+                  <label className="flex items-center gap-1"><input type="radio" checked={impMode === 'replace'} onChange={() => setImpMode('replace')} /> Bu fon+portföyü değiştir</label>
+                </div>
+              </div>
+              <textarea value={impText} onChange={(e) => setImpText(e.target.value)} rows={8} placeholder="14.10.2026&#9;A&#9;118.424.322&#9;500.423.999,53&#10;26.11.2026&#9;S&#9;22.706.538&#9;100.000.002,07" className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono outline-none focus:border-indigo-400" />
+              {impText.trim() && (
+                <div className="mt-3 border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-slate-500 flex justify-between"><span>Önizleme</span><span><span className="text-emerald-600">{impOk.length} geçerli</span>{impRows.length - impOk.length > 0 && <span className="text-rose-600"> · {impRows.length - impOk.length} hatalı</span>}</span></div>
+                  <div className="max-h-48 overflow-y-auto">
+                    <table className="w-full text-xs">
+                      <tbody>
+                        {impRows.map((r, i) => (
+                          <tr key={i} className={`border-t border-slate-100 ${r.ok ? '' : 'bg-rose-50'}`}>
+                            {r.ok ? (<>
+                              <td className="px-2 py-1">{r.date}</td>
+                              <td className="px-2 py-1">{r.type === 'buy' ? <span className="text-emerald-600 font-semibold">Alış</span> : <span className="text-rose-600 font-semibold">Satış</span>}</td>
+                              <td className="px-2 py-1 text-right tabular-nums">{fmtQty(r.quantity)}</td>
+                              <td className="px-2 py-1 text-right tabular-nums">{r.price.toFixed(6)}</td>
+                              <td className="px-2 py-1 text-right tabular-nums text-slate-500">{fmtCur(r.totalAmount)}</td>
+                            </>) : (<td colSpan={5} className="px-2 py-1 text-rose-600">✕ {r.err}: <span className="font-mono text-slate-500">{r.raw}</span></td>)}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-end gap-3 mt-4">
+                <button onClick={() => setImportOpen(false)} className="px-4 py-2 text-slate-500 hover:bg-slate-100 rounded-lg font-medium">İptal</button>
+                <button onClick={doImport} disabled={!impOk.length || !impFon || !impPf} className="px-4 py-2 text-white rounded-lg font-medium bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed">{impOk.length} işlemi içe aktar</button>
+              </div>
+            </div>
+          </div>
+        )}
         {modalConfig.isOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
             <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6">
